@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>แผนที่โซนหมู่บ้าน</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;600&display=swap">
+<style>
+:root{color-scheme:light;--ink:#123c3a;--bg:#f4f8f6;--line:#b7ccc6}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--ink:#dcefe9;--bg:#10201f;--line:#365650}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{display:grid;grid-template-columns:320px 1fr;grid-template-rows:100%;font:15px "IBM Plex Sans Thai",sans-serif;color:var(--ink);background:var(--bg)}
+aside{overflow:auto;padding:14px;border-right:1px solid var(--line)}
+h1{font-size:20px;margin:0 0 10px}
+input,select,button{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:7px;width:100%;margin-bottom:8px}
+input[type=checkbox]{width:auto}
+button{cursor:pointer;text-align:left}
+#go{background:#123c3a;color:#fff;text-align:center}
+#map{height:100%}
+.leaflet-popup-content{color:#123c3a}
+.leaflet-container{overflow:hidden;position:relative}
+.leaflet-pane,.leaflet-tile,.leaflet-tile-container,.leaflet-layer,.leaflet-pane>svg{position:absolute;left:0;top:0}
+.leaflet-popup,.leaflet-tooltip{position:absolute}
+.leaflet-container img.leaflet-tile{max-width:none!important}
+@media(max-width:700px){body{grid-template-columns:100%;grid-template-rows:55% 45%}#map{order:-1}}
+</style>
+</head>
+<body>
+<aside>
+  <h1>แผนที่โซนหมู่บ้าน</h1>
+  <input id="amp" placeholder="อำเภอ เช่น ปัว">
+  <input id="prov" placeholder="จังหวัด เช่น น่าน">
+  <button id="go">แสดงแผนที่</button>
+  <button id="demo">ลองด้วยข้อมูลสมมติ (ไม่ต้องดึงข้อมูล)</button>
+  <p id="status">กรอกชื่ออำเภอและจังหวัดเพื่อเริ่ม</p>
+
+  <label><input type="checkbox" id="adding"> โหมดปักหมุด (แตะแผนที่)</label>
+  <select id="type"><option value="customer">ลูกค้า (สีส้ม)</option><option value="shop">ร้านค้า (สีน้ำเงิน)</option></select>
+  <input id="name" placeholder="ชื่อลูกค้า / ร้านค้า">
+
+  <p>นำเข้าข้อมูลจริง (CSV: name,lat,lng หรือ GeoJSON) ถ้ายังไม่มีอำเภอ ให้นำเข้าขอบเขตอำเภอก่อน</p>
+  <input type="file" id="file">
+  <button id="export">บันทึกโซนและหมุดเป็น GeoJSON</button>
+  <div id="list"></div>
+</aside>
+<div id="map"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Turf.js/6.5.0/turf.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const map = L.map('map').setView([15, 101], 6);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+  {maxZoom: 19, attribution: '© OpenStreetMap contributors'})
+  .on('tileerror', () => { if (!district) status('แผนที่พื้นหลังโหลดไม่ได้ (การเชื่อมต่อถูกบล็อก)'); }).addTo(map);
+const zoneLayer = L.layerGroup().addTo(map);
+const realLayer = L.featureGroup().addTo(map);
+const pinLayer = L.layerGroup().addTo(map);
+let district = null, villages = [], zones = [], pins = [], demo = false;
+try { pins = JSON.parse(localStorage.getItem('pins')) || []; } catch (e) {}
+
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const status = t => $('status').textContent = t;
+async function getJSON(url, opt) {
+  let r;
+  try { r = await fetch(url, opt); }
+  catch (e) { throw new Error('เชื่อมต่อ ' + new URL(url).host + ' ไม่ได้ ถ้าเปิดไฟล์ในแอป Claude หรือแอปไฟล์ ให้อัปขึ้นเว็บแล้วเปิดด้วย Safari หรือ Chrome'); }
+  if (!r.ok) throw new Error('เซิร์ฟเวอร์ตอบ ' + r.status + ' ลองใหม่ภายหลัง');
+  return r.json();
+}
+
+// 1) ดึงขอบเขตอำเภอ และจุดหมู่บ้านจาก OpenStreetMap
+$('go').onclick = async () => {
+  const a = $('amp').value.trim(), p = $('prov').value.trim();
+  if (!a || !p) return status('กรอกทั้งอำเภอและจังหวัด');
+  $('go').disabled = true;
+  try {
+    status('กำลังค้นหาขอบเขตอำเภอ…');
+    const q = (/^(อำเภอ|เขต)/.test(a) ? a : 'อำเภอ' + a) + ', ' + p;
+    const found = await getJSON('https://nominatim.openstreetmap.org/search?format=jsonv2&polygon_geojson=1&countrycodes=th&accept-language=th&q=' + encodeURIComponent(q));
+    const hit = found.find(r => r.osm_type === 'relation' && /Polygon/.test(r.geojson.type) && /^(อำเภอ|เขต)/.test(r.name));
+    if (!hit) throw new Error('ไม่พบขอบเขตอำเภอ ตรวจตัวสะกด');
+
+    status('กำลังดึงจุดหมู่บ้าน…');
+    const query = `[out:json][timeout:90];area(id:${3600000000 + hit.osm_id})->.a;
+      nwr["place"~"^(village|hamlet)$"](area.a);out center;`;
+    let data, lastError;
+    for (const host of ['overpass-api.de', 'overpass.private.coffee']) {
+      try {
+        data = await getJSON(`https://${host}/api/interpreter`, {method: 'POST', body: new URLSearchParams({data: query})});
+        break;
+      } catch (err) { lastError = err; }
+    }
+    if (!data) throw lastError;
+
+    district = turf.feature(hit.geojson);
+    demo = false;
+    villages = data.elements.map(e => {
+      const c = e.center || e;
+      return turf.point([c.lon, c.lat], {name: e.tags['name:th'] || e.tags.name || 'ไม่มีชื่อ'});
+    });
+    realLayer.clearLayers();
+    build();
+  } catch (e) { status('ผิดพลาด: ' + e.message); }
+  $('go').disabled = false;
+};
+
+$('demo').onclick = () => {
+  demo = true;
+  district = turf.polygon([[[100.90,19.10],[101.02,19.08],[101.08,19.17],[101.03,19.26],[100.92,19.24],[100.87,19.17],[100.90,19.10]]]);
+  villages = [[100.92,19.13],[100.97,19.11],[101.03,19.15],[100.95,19.18],[101.00,19.21],[100.91,19.21],[101.04,19.20],[100.98,19.15]]
+    .map((c, i) => turf.point(c, {name: 'หมู่บ้านสมมติ ' + (i + 1)}));
+  realLayer.clearLayers();
+  build();
+  status('ข้อมูลสมมติเพื่อทดสอบ ไม่ใช่หมู่บ้านจริง');
+};
+
+// 2) สร้าง Voronoi แล้วตัดด้วยขอบเขตอำเภอ
+function build() {
+  zoneLayer.clearLayers();
+  zones = [];
+  const seen = new Set();   // ตัดจุดซ้ำ และจุดนอกอำเภอ
+  const pts = villages.filter(v => {
+    const key = v.geometry.coordinates.map(n => n.toFixed(6)).join();
+    if (seen.has(key) || !turf.booleanPointInPolygon(v, district)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  if (pts.length) {
+    const cells = turf.voronoi(turf.featureCollection(pts), {bbox: turf.bbox(district)});
+    cells.features.forEach((cell, i) => {
+      const z = turf.intersect(cell, district);
+      if (!z) return;
+      z.properties = {name: pts[i].properties.name};
+      const layer = L.geoJSON(z, {style: {color: '#fff', weight: 1.5,
+          fillColor: `hsl(${i * 137.5 % 360},55%,50%)`, fillOpacity: 0.35}})
+        .bindTooltip(esc(z.properties.name), {sticky: true}).addTo(zoneLayer);
+      zones.push({f: z, layer});
+      L.circleMarker(pts[i].geometry.coordinates.slice().reverse(),
+        {radius: 3, color: '#123c3a', interactive: false}).addTo(zoneLayer);
+    });
+  }
+  const outline = L.geoJSON(district, {interactive: false,
+    style: {color: '#123c3a', weight: 3, fill: false}}).addTo(zoneLayer);
+  map.fitBounds(outline.getBounds());
+  realLayer.bringToFront();
+  drawPins();
+  status(pts.length ? `มีจุดหมู่บ้าน ${pts.length} จุด` : 'ไม่พบจุดหมู่บ้าน ให้นำเข้าไฟล์ CSV หรือ GeoJSON');
+}
+
+// 3) หมุดลูกค้า / ร้านค้า
+const zoneAt = p => zones.find(z => turf.booleanPointInPolygon([p.lng, p.lat], z.f));
+const zoneName = p => zoneAt(p)?.f.properties.name || 'นอกโซน';
+
+function drawPins() {
+  pinLayer.clearLayers();
+  const count = new Map();
+  pins.forEach((p, i) => {
+    const shop = p.type === 'shop', z = zoneAt(p);
+    const c = count.get(z) || [0, 0];
+    c[shop ? 1 : 0]++;
+    count.set(z, c);
+    const box = document.createElement('div');
+    box.innerHTML = `<b>${esc(p.name)}</b><br>${shop ? 'ร้านค้า' : 'ลูกค้า'} โซน ${esc(zoneName(p))}<br><button>ลบหมุด</button>`;
+    box.querySelector('button').onclick = () => { pins.splice(i, 1); save(); };
+    L.circleMarker([p.lat, p.lng], {radius: 8, color: '#fff', weight: 2, fillOpacity: 1,
+      fillColor: shop ? '#2456a6' : '#e4572e', bubblingMouseEvents: false}).bindPopup(box).addTo(pinLayer);
+  });
+  $('list').innerHTML = '';
+  [...zones].sort((a, b) => a.f.properties.name.localeCompare(b.f.properties.name, 'th')).forEach(z => {
+    const c = count.get(z) || [0, 0], b = document.createElement('button');
+    b.textContent = `${z.f.properties.name} (ลูกค้า ${c[0]}, ร้าน ${c[1]})`;
+    b.onclick = () => map.fitBounds(z.layer.getBounds());
+    $('list').append(b);
+  });
+}
+function save() {
+  try { localStorage.setItem('pins', JSON.stringify(pins)); } catch (e) {}
+  drawPins();
+}
+map.on('click', e => {
+  if (!$('adding').checked) return;
+  pins.push({lat: e.latlng.lat, lng: e.latlng.lng, type: $('type').value,
+    name: $('name').value.trim() || 'ไม่มีชื่อ'});
+  $('name').value = '';
+  save();
+});
+
+// 4) นำเข้าข้อมูลจริง: จุด = หมู่บ้าน, polygon = ขอบเขตจริง (เส้นประแดง)
+$('file').onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const text = (await file.text()).replace(/^\uFEFF/, '');
+    const features = file.name.toLowerCase().endsWith('.csv')
+      ? text.trim().split(/\r?\n/).slice(1).filter(Boolean).map(line => {
+          const [name, lat, lng] = line.split(',');
+          return turf.point([parseFloat(lng), parseFloat(lat)], {name});
+        })
+      : JSON.parse(text).features;
+    const points = features.filter(x => x.geometry?.type === 'Point' && !x.properties?.type);
+    const polys = features.filter(x => /Polygon/.test(x.geometry?.type));
+    const isNew = !district || demo;
+    if (isNew) {
+      if (!polys.length) return status('นำเข้าขอบเขตอำเภอ (GeoJSON polygon) ก่อน');
+      district = polys.shift();
+      villages = [];
+      demo = false;
+      realLayer.clearLayers();
+    }
+    if (points.length) villages = points.map(x => turf.point(x.geometry.coordinates, {name: x.properties?.name || 'ไม่มีชื่อ'}));
+    if (isNew || points.length) build();
+    if (polys.length) {
+      realLayer.clearLayers();
+      L.geoJSON(polys, {interactive: false,
+        style: {color: '#c1121f', weight: 2, dashArray: '6 4', fill: false},
+        onEachFeature: (x, l) => l.bindTooltip(esc(x.properties?.name || 'ขอบเขตจริง'), {permanent: true, direction: 'center'})
+      }).addTo(realLayer);
+    }
+  } catch (err) { status('อ่านไฟล์ไม่ได้: ' + err.message); }
+};
+
+$('export').onclick = () => {
+  const fc = turf.featureCollection([...zones.map(z => z.f),
+    ...pins.map(p => turf.point([p.lng, p.lat], {name: p.name, type: p.type, zone: zoneName(p)}))]);
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(fc)], {type: 'application/geo+json'}));
+  link.download = 'zones-and-pins.geojson';
+  link.click();
+};
+drawPins();
+</script>
+</body>
+</html>
